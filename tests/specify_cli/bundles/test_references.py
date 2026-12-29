@@ -287,6 +287,65 @@ def test_online_validation_warns_for_extension_http_protocol_error(
     assert len(warnings) == 1 and "unreachable" in warnings[0]
 
 
+@pytest.mark.parametrize("packaged_version", ["1.1.0", "2.0.0", "1.0.1-rc1"])
+@pytest.mark.parametrize("historical_version", ["1.0.0", "1.0.2", None])
+def test_incompatible_bundled_workflow_requires_exact_historical_release(
+    tmp_path: Path, monkeypatch, packaged_version: str, historical_version: str | None,
+):
+    import specify_cli._assets as assets
+    from specify_cli.bundles import component_catalog
+    from specify_cli.workflows.catalog import WorkflowCatalog
+
+    root = make_project(tmp_path)
+    payload = root / "packaged-workflow"
+    payload.mkdir()
+    (payload / "workflow.yml").write_text(
+        yaml.safe_dump({"workflow": {"id": "x", "version": packaged_version}}),
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(assets, "_locate_bundled_workflow", lambda cid: payload)
+    entry = {
+        "version": "3.0.0",
+        "url": "https://example.com/current.yml",
+        "sha256": "b" * 64,
+        "releases": {},
+    }
+    if historical_version is not None:
+        entry["releases"][historical_version] = {
+            "url": "https://example.com/historical.yml",
+            "sha256": "a" * 64,
+        }
+    _mock_catalog(monkeypatch, WorkflowCatalog, "workflows", "x", entry)
+    original_select = component_catalog.select_catalog_release
+    selections = []
+
+    def select(component, current):
+        selected = original_select(component, current)
+        selections.append((component.version, selected))
+        return selected
+
+    monkeypatch.setattr(component_catalog, "select_catalog_release", select)
+    warnings = []
+    check = make_reference_checker(root, allow_network=True, warnings=warnings)
+
+    problem = check(_ref("workflows", "x"))
+
+    assert len(selections) == 1
+    requested, selected = selections[0]
+    assert requested == "1.0.0"
+    if historical_version == "1.0.0":
+        assert problem is None
+        assert selected is not None
+        assert selected["version"] == "1.0.0"
+        assert selected["url"] == "https://example.com/historical.yml"
+        assert selected["sha256"] == "a" * 64
+    else:
+        assert problem is not None
+        assert "workflow 'x' at 1.0.0 is not available" in problem
+        assert selected is None
+    assert warnings == []
+
+
 def test_online_validation_checks_winning_exact_release_and_source(tmp_path, monkeypatch):
     import specify_cli._assets as assets
     from specify_cli.workflows.catalog import WorkflowCatalog
@@ -818,6 +877,62 @@ def test_online_validation_rejects_unsafe_catalog_redirect(
 
     assert "unsafe catalog redirect" in check(_ref(kind, "requested"))
     assert warnings == []
+
+
+@pytest.mark.parametrize("kind,expired_cache", [
+    ("extensions", False),
+    ("presets", False),
+    ("workflows", False),
+    ("steps", False),
+    ("workflows", True),
+    ("steps", True),
+])
+def test_online_validation_rejects_initial_catalog_url_policy_failure(
+    tmp_path, monkeypatch, kind, expired_cache,
+):
+    from unittest.mock import patch
+
+    from specify_cli.authentication import http
+    from specify_cli.extensions import CatalogEntry, ExtensionCatalog
+    from specify_cli.presets import PresetCatalog, PresetCatalogEntry
+    from specify_cli.workflows.catalog import (
+        StepCatalog, StepCatalogEntry, WorkflowCatalog, WorkflowCatalogEntry,
+    )
+
+    catalog, entry = {
+        "extensions": (ExtensionCatalog, CatalogEntry),
+        "presets": (PresetCatalog, PresetCatalogEntry),
+        "workflows": (WorkflowCatalog, WorkflowCatalogEntry),
+        "steps": (StepCatalog, StepCatalogEntry),
+    }[kind]
+    monkeypatch.setattr(
+        catalog, "get_active_catalogs",
+        lambda self: [
+            entry("https://ex%61mple.com/catalog.json", "trusted", 1, True),
+        ],
+    )
+    if expired_cache:
+        import json
+
+        instance = catalog(tmp_path)
+        data, metadata = instance._get_cache_paths("https://ex%61mple.com/catalog.json")
+        data.parent.mkdir(parents=True, exist_ok=True)
+        data.write_text(json.dumps({
+            kind: {"requested": _installable_current(kind)},
+        }), encoding="utf-8")
+        metadata.write_text(json.dumps({"fetched_at": 0}), encoding="utf-8")
+    warnings = []
+    check = make_reference_checker(tmp_path, allow_network=True, warnings=warnings)
+
+    with patch.object(http, "_load_config") as load_config, patch.object(
+        http.urllib.request, "build_opener",
+    ) as build_opener:
+        problem = check(_ref(kind, "requested"))
+        assert problem is not None
+        assert "unsafe request URL" in problem
+        assert warnings == []
+        load_config.assert_not_called()
+        build_opener.assert_not_called()
 
 
 @pytest.mark.parametrize("kind", ["extensions", "presets"])

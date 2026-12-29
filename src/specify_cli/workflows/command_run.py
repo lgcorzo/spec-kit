@@ -20,7 +20,6 @@ def workflow_run(
 ):
     """Run a workflow from an installed ID or local YAML path."""
     from ..integrations.installer import IntegrationInstallError
-    from . import load_custom_steps
     from .engine import WorkflowEngine
 
     source_path = cli.Path(source).expanduser()
@@ -34,14 +33,24 @@ def workflow_run(
         # explicitly names a project, in which case the strict override applies.
         override = cli._resolve_init_dir_override()
         project_root = override if override is not None else cli.Path.cwd()
+        from .._project import (
+            ProjectResolutionError,
+            preflight_project_policy,
+            render_project_error,
+        )
+
+        try:
+            preflight_project_policy(project_root)
+        except ProjectResolutionError as exc:
+            render_project_error(exc)
         cli._reject_unsafe_workflow_storage(project_root)
     else:
         project_root = cli._require_specify_project(load_integrations=False)
 
+    cli._load_project_workflow_plugins_or_exit(project_root, json_output=json_output)
     try:
+        engine = WorkflowEngine(project_root)
         with cli._stdout_to_stderr_when(json_output):
-            load_custom_steps(project_root)
-            engine = WorkflowEngine(project_root)
             engine._load_integrations()
     except (IntegrationInstallError, OSError) as exc:
         cli._fail_integration_load(exc, json_output=json_output)
@@ -113,9 +122,13 @@ def workflow_run(
 
     if not json_output:
         cli.console.print(
-            f"\n[bold cyan]Running workflow:[/bold cyan] {definition.name} ({definition.id})"
+            f"\n[bold cyan]Running workflow:[/bold cyan] "
+            f"{cli._escape_markup(definition.name)} "
+            f"({cli._escape_markup(definition.id)})"
         )
-        cli.console.print(f"[dim]Version: {definition.version}[/dim]\n")
+        cli.console.print(
+            f"[dim]Version: {cli._escape_markup(definition.version)}[/dim]\n"
+        )
 
     try:
         with cli._stdout_to_stderr_when(json_output):
@@ -149,9 +162,11 @@ def workflow_run(
     except OSError as exc:
         cli._fail_workflow_execution(exc, json_output=json_output, state=engine._execution_state.get())
     except ValueError as exc:
+        cli._fail_recorded_run(exc, json_output=json_output, state=engine._execution_state.get())
         err.print(f"[red]Error:[/red] {cli._escape_markup(str(exc))}")
         raise cli.typer.Exit(1)
     except Exception as exc:
+        cli._fail_recorded_run(exc, json_output=json_output, state=engine._execution_state.get())
         err.print(f"[red]Workflow failed:[/red] {cli._escape_markup(str(exc))}")
         raise cli.typer.Exit(1)
 

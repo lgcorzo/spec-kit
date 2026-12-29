@@ -51,7 +51,6 @@ safe-outputs:
     max: 1
     allowed-files:
       - bundles/catalog.community.json
-      - docs/community/bundles.md
     protected-files:
       policy: blocked
       exclude:
@@ -109,7 +108,14 @@ not turn environment blockers into submission failures.
 
 This workflow is triggered by an `issues: labeled` event and is gated to the
 `bundle-submission` label. Before processing, verify that the issue title starts
-with `[Bundle]:`. If it does not, stop without commenting.
+with `[Bundle]:`.
+If it does not, emit one `add_comment` on the issue:
+
+> The bundle-submission workflow stopped before validation because the issue title does not start with `[Bundle]:`.
+
+Include `[Workflow run](${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }})`,
+then stop without validation, label changes, catalog/docs edits, or PR creation.
+Do not substitute `noop` for this comment. Otherwise, continue to Step 1.
 
 ## Step 1 - Read and Parse the Issue
 
@@ -385,24 +391,12 @@ Validate the complete file:
 python3 -c "import json; json.load(open('bundles/catalog.community.json')); print('Valid JSON')"
 ```
 
-## Step 5 - Update Community Documentation
+## Step 5 - Catalog-Generated Community Documentation
 
-Add or update the bundle in `docs/community/bundles.md`. Keep rows alphabetical
-by bundle name:
-
-```text
-| <Name> | <Description> | `<role>` | <component counts> | <None or documented> | [<repo-name>](<repository>) |
-```
-
-Before rendering the row, convert every user-derived display value to
-single-line plain text: collapse CR/LF sequences to spaces, remove control
-characters, and backslash-escape `\`, `|`, backticks, `*`, `_`, `[`, `]`, `<`,
-and `>`. Use the validated HTTPS GitHub repository URL unchanged only as the
-Markdown link destination.
-
-Render component counts compactly, omitting zero-valued component types. Use
-`None` when no companion catalogs are needed and `Documented` otherwise; the
-repository README remains the source for the actual URLs.
+The documentation build generates the community bundle directory and detail
+pages directly from the catalog. Do not edit `docs/community/bundles.md` or
+generated documentation. The repository README remains the source for required
+component catalog URLs and setup commands.
 
 ## Step 6 - Create a Draft Pull Request
 
@@ -410,7 +404,7 @@ Create one draft pull request.
 
 This repository-owned gh-aw maintenance workflow does not perform the contributor
 open-PR count check or request confirmation. After successful validation and
-allowed catalog/docs file updates, emit the configured draft `create_pull_request`
+allowed catalog updates, emit the configured draft `create_pull_request`
 safe output regardless of the submitter's or filing account's open PR count.
 
 - New entry branch:
@@ -420,8 +414,8 @@ safe output regardless of the submitter's or filing account's open PR count.
 - New title: `Add <Bundle Name> bundle to community catalog`
 - Update title: `Update <Bundle Name> bundle to v<version>`
 
-The commit and PR description must summarize the catalog and documentation
-changes, list the validation results, include
+The commit and PR description must summarize the catalog changes, list the
+validation results, include
 `Closes #${{ github.event.issue.number }}`, and mention the submitter with
 `cc @<issue-author>`.
 
@@ -433,9 +427,8 @@ Assisted-by: GitHub Copilot (model: <name-if-known>, autonomous)
 
 ## Important Rules
 
-- Modify only `bundles/catalog.community.json` and
-  `docs/community/bundles.md`.
-- Keep JSON entries sorted by ID and documentation rows sorted by name.
+- Modify only `bundles/catalog.community.json`.
+- Keep JSON entries sorted by ID; documentation is generated at build time.
 - Never set a community bundle's `verified` field to true.
 - Never add, enable, or change the policy of a submitted catalog.
 - Never describe validation as a security audit or endorsement.

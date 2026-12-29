@@ -18,10 +18,35 @@ from specify_cli import app
 from specify_cli.extensions import (
     ExtensionManager,
 )
+from tests.specify_cli.extensions._helpers import (
+    LISTED_COMMAND_NAME_CASES,
+    write_listing_project_options,
+)
 
 
 class TestExtensionInfoRendering:
     """Rendering tests for ``specify extension info``."""
+
+    @pytest.mark.parametrize(
+        ("downloads", "stars", "expected"),
+        [(0, 0, False), (12, 3, True)],
+    )
+    def test_info_omits_unmeasured_statistics(
+        self, capsys, downloads, stars, expected
+    ):
+        from specify_cli.extensions._commands import _print_extension_info
+
+        manager = MagicMock()
+        manager.registry.is_installed.return_value = False
+        ext_info = {
+            "id": "example", "name": "Example", "version": "1.0.0",
+            "description": "Example extension", "_catalog_name": "community",
+            "downloads": downloads, "stars": stars,
+        }
+        _print_extension_info(ext_info, manager)
+        output = capsys.readouterr().out
+        assert ("Statistics:" in output) is expected
+        assert ("Downloads:" in output) is expected
 
     @pytest.mark.parametrize(
         "downloads",
@@ -62,6 +87,17 @@ class TestExtensionInfoRendering:
 
 class TestExtensionInfoCLI:
     """CLI tests for ``specify extension info``."""
+
+    def test_info_shows_incomplete_catalog_entry(self, incomplete_catalog_entry):
+        result = CliRunner().invoke(app, ["extension", "info", "example"])
+
+        assert result.exit_code == 0, result.output
+        assert incomplete_catalog_entry in result.output
+        assert "ID: example" in result.output
+
+        healthy = CliRunner().invoke(app, ["extension", "info", "healthy"])
+        assert healthy.exit_code == 0, healthy.output
+        assert "Healthy (v2.0.0)" in healthy.output
 
     def test_info_discovery_only_shows_candidate_archive_url(self, tmp_path):
         """For a discovery-only entry that carries a ``download_url``, ``info``
@@ -239,3 +275,194 @@ def test_forge_extension_info_hyphenates_command_names(
     # not the manifest's dotted name.
     assert "speckit-test-ext-hello" in output, output
     assert "speckit.test-ext.hello" not in output, output
+
+
+@pytest.mark.parametrize(
+    ("init_options", "listed", "not_listed"), LISTED_COMMAND_NAME_CASES
+)
+def test_extension_info_listing_matches_registered_command_names(
+    extension_dir, project_dir, monkeypatch, init_options, listed, not_listed
+):
+    """`extension info` for an installed extension must show each command the
+    way the active agent registers it, for every integration rather than only
+    the agents special-cased by name."""
+
+    from rich.console import Console
+
+    from specify_cli.extensions import _commands
+
+    write_listing_project_options(project_dir, init_options)
+
+    manager = ExtensionManager(project_dir)
+    manager.install_from_directory(
+        extension_dir, "1.0.0", register_commands=False
+    )
+
+    # Force the "installed locally, not in catalog" branch, which prints the
+    # local manifest's Commands section, and avoid any network catalog lookup.
+    monkeypatch.setattr(
+        _commands, "_resolve_catalog_extension", lambda *a, **k: (None, None)
+    )
+
+    buf = io.StringIO()
+    monkeypatch.setattr(
+        _commands, "console", Console(file=buf, force_terminal=False, width=200)
+    )
+    # Restore the cwd before the temp_dir fixture removes the project; Windows
+    # cannot delete the current working directory.
+    old_cwd = os.getcwd()
+    try:
+        os.chdir(project_dir)
+        _commands.extension_info("test-ext")
+    except SystemExit:
+        pass
+    finally:
+        os.chdir(old_cwd)
+
+    output = buf.getvalue()
+    assert f"• {listed}: " in output, output
+    assert f"• {not_listed}: " not in output, output
+
+
+def _installed_info_output(
+    extension_dir, project_dir, monkeypatch, catalog_entry, *, enabled=True,
+    corrupt=False,
+):
+    """Install ``test-ext`` v1.0.0, optionally disable it or corrupt its
+    registry entry, and return the ``extension info`` output with the catalog
+    lookup stubbed to ``catalog_entry``."""
+
+    from rich.console import Console
+
+    from specify_cli.extensions import _commands
+
+    manager = ExtensionManager(project_dir)
+    manager.install_from_directory(
+        extension_dir, "1.0.0", register_commands=False
+    )
+    if not enabled:
+        manager.registry.update("test-ext", {"enabled": False})
+    if corrupt:
+        registry_path = manager.registry.registry_path
+        data = json.loads(registry_path.read_text(encoding="utf-8"))
+        data["extensions"]["test-ext"] = "corrupted"
+        registry_path.write_text(json.dumps(data), encoding="utf-8")
+
+    monkeypatch.setattr(
+        _commands, "_resolve_catalog_extension", lambda *a, **k: (catalog_entry, None)
+    )
+    buf = io.StringIO()
+    monkeypatch.setattr(
+        _commands, "console", Console(file=buf, force_terminal=False, width=200)
+    )
+    old_cwd = os.getcwd()
+    try:
+        os.chdir(project_dir)
+        _commands.extension_info("test-ext")
+    finally:
+        os.chdir(old_cwd)
+    return buf.getvalue()
+
+
+def _catalog_entry(version):
+    return {
+        "id": "test-ext",
+        "name": "Test Extension",
+        "version": version,
+        "description": "A test extension",
+        "_catalog_name": "default",
+        "_install_allowed": True,
+    }
+
+
+def test_extension_info_shows_installed_version_when_catalog_differs(
+    extension_dir, project_dir, monkeypatch
+):
+    """The header must show the installed version, not the catalog's, and a
+    newer catalog version is offered as an update."""
+
+    output = _installed_info_output(
+        extension_dir, project_dir, monkeypatch, _catalog_entry("9.9.9")
+    )
+
+    assert "Test Extension (v1.0.0)" in output, output
+    assert "(v9.9.9)" not in output, output
+    assert (
+        "Update available: v9.9.9 (specify extension update test-ext)" in output
+    ), output
+    assert "Disabled" not in output, output
+
+
+def test_extension_info_update_line_has_single_v_prefix(
+    extension_dir, project_dir, monkeypatch
+):
+    output = _installed_info_output(
+        extension_dir, project_dir, monkeypatch, _catalog_entry("v2.0.0")
+    )
+
+    assert "Update available: v2.0.0 (" in output, output
+    assert "vv2.0.0" not in output, output
+
+
+def test_extension_info_update_line_omits_command_for_discovery_only_catalog(
+    extension_dir, project_dir, monkeypatch
+):
+    """`extension update` does not install from discovery-only catalogs, so
+    the newer version is shown without the update command."""
+
+    entry = _catalog_entry("9.9.9")
+    entry["_install_allowed"] = False
+    output = _installed_info_output(extension_dir, project_dir, monkeypatch, entry)
+
+    assert "Update available: v9.9.9" in output, output
+    assert "specify extension update" not in output, output
+
+
+@pytest.mark.parametrize("catalog_version", ["1.0", "1.0.0", "0.9.0"])
+def test_extension_info_omits_update_unless_catalog_is_newer(
+    extension_dir, project_dir, monkeypatch, catalog_version
+):
+    """An equal (however spelled) or older catalog version is not an update."""
+
+    output = _installed_info_output(
+        extension_dir, project_dir, monkeypatch, _catalog_entry(catalog_version)
+    )
+
+    assert "Test Extension (v1.0.0)" in output, output
+    assert "Update available" not in output, output
+    assert "Disabled" not in output, output
+
+
+def test_extension_info_does_not_show_catalog_version_for_corrupt_entry(
+    extension_dir, project_dir, monkeypatch
+):
+    """A corrupted registry entry must not fall back to the catalog's version
+    in the header."""
+
+    output = _installed_info_output(
+        extension_dir, project_dir, monkeypatch, _catalog_entry("9.9.9"),
+        corrupt=True,
+    )
+
+    assert "Extension metadata appears to be corrupted" in output, output
+    assert "Test Extension (vunknown)" in output, output
+    assert "(v9.9.9)" not in output, output
+    assert "Update available" not in output, output
+    assert "✓ Installed" in output, output
+
+
+@pytest.mark.parametrize("in_catalog", [True, False])
+def test_extension_info_shows_disabled_state(
+    extension_dir, project_dir, monkeypatch, in_catalog
+):
+    """A disabled extension is reported as disabled whether or not the
+    catalog also lists it."""
+
+    catalog_entry = _catalog_entry("9.9.9") if in_catalog else None
+    output = _installed_info_output(
+        extension_dir, project_dir, monkeypatch, catalog_entry, enabled=False
+    )
+
+    assert "Test Extension (v1.0.0)" in output, output
+    assert "✓ Installed" in output, output
+    assert "Status: Disabled" in output, output
