@@ -123,29 +123,14 @@ def extension_info(
             _commands.console.print()
 
             if ext_manifest.commands:
-                # Print each command the way the active agent registers it.
-                # Cline and Forge hyphenate command names (e.g. Forge invokes
-                # `/speckit-jira-sync`, not the manifest's dotted
-                # `speckit.jira.sync`), so mirror the same formatting used by
-                # `extension add`'s "Provided commands" listing — otherwise the
-                # names shown here don't match what the user actually types.
-                selected_ai = _commands.load_init_options(project_root).get("ai")
-                if selected_ai == "cline":
-                    from specify_cli.integrations.cline import (
-                        format_cline_command_name as _format_command_name,
-                    )
-                elif selected_ai == "forge":
-                    from specify_cli.integrations.forge import (
-                        format_forge_command_name as _format_command_name,
-                    )
-                else:
-                    _format_command_name = None
-
+                # Print each command the way the active agent registers it
+                # (e.g. Codex registers `speckit-jira-sync`, not the manifest's
+                # dotted `speckit.jira.sync`), matching `extension add`'s
+                # "Provided commands" listing, so the names shown here are the
+                # ones the user actually types.
                 _commands.console.print("[bold]Commands:[/bold]")
                 for cmd in ext_manifest.commands:
-                    cmd_name = cmd['name']
-                    if _format_command_name is not None:
-                        cmd_name = _format_command_name(cmd_name)
+                    cmd_name = _commands._registered_command_name(project_root, cmd['name'])
                     _commands.console.print(f"  • {_escape_markup(str(cmd_name))}: {_escape_markup(str(cmd.get('description', '')))}")
                 _commands.console.print()
 
@@ -158,6 +143,8 @@ def extension_info(
 
         _commands.console.print()
         _commands.console.print("[green]✓ Installed[/green]")
+        if metadata_is_dict and not metadata.get("enabled", True):
+            _commands.console.print("[dim]Status:[/dim] [yellow]Disabled[/yellow]")
         priority = normalize_priority(metadata.get("priority") if metadata_is_dict else None)
         _commands.console.print(f"[dim]Priority:[/dim] {priority}")
         _commands.console.print(f"\nTo remove: specify extension remove {_escape_markup(str(resolved_installed_id))}")
@@ -175,16 +162,33 @@ def extension_info(
 
 def _print_extension_info(ext_info: dict, manager):
     """Print formatted extension info from catalog data."""
+    from .._version import _is_newer
     from . import normalize_priority
+
+    # An installed extension's version and enabled state come from the
+    # registry: the catalog entry may list a different (usually newer) version.
+    is_installed = manager.registry.is_installed(ext_info['id'])
+    metadata = manager.registry.get(ext_info['id']) if is_installed else None
+    metadata_is_dict = isinstance(metadata, dict)
+    if is_installed and not metadata_is_dict:
+        _commands.console.print(
+            "[yellow]Warning:[/yellow] Extension metadata appears to be corrupted; "
+            "some information may be unavailable."
+        )
+    catalog_version = str(ext_info.get('version', 'unknown'))
+    if is_installed:
+        version = metadata.get("version", "unknown") if metadata_is_dict else "unknown"
+    else:
+        version = catalog_version
 
     # Header
     verified_badge = " [green]✓ Verified[/green]" if ext_info.get("verified") else ""
-    _commands.console.print(f"\n[bold]{_escape_markup(str(ext_info['name']))}[/bold] (v{_escape_markup(str(ext_info['version']))}){verified_badge}")
+    _commands.console.print(f"\n[bold]{_escape_markup(str(ext_info.get('name', ext_info['id'])))}[/bold] (v{_escape_markup(str(version))}){verified_badge}")
     _commands.console.print(f"ID: {_escape_markup(str(ext_info['id']))}")
     _commands.console.print()
 
     # Description
-    _commands.console.print(f"{_escape_markup(str(ext_info['description']))}")
+    _commands.console.print(f"{_escape_markup(str(ext_info.get('description', '')))}")
     _commands.console.print()
 
     # Author and License
@@ -255,7 +259,8 @@ def _print_extension_info(ext_info: dict, manager):
         # Same untrusted-value/Rich-markup hazard as `downloads` above, in the
         # same joined string.
         stats.append(f"Stars: {_escape_markup(str(stars))}")
-    if stats:
+    # Community catalog zeroes are placeholders, not measured usage.
+    if stats and not (downloads == 0 and stars == 0):
         _commands.console.print(f"[bold]Statistics:[/bold] {' | '.join(stats)}")
         _commands.console.print()
 
@@ -272,15 +277,19 @@ def _print_extension_info(ext_info: dict, manager):
     _commands.console.print()
 
     # Installation status and command
-    is_installed = manager.registry.is_installed(ext_info['id'])
     install_allowed = ext_info.get("_install_allowed", True)
     safe_id = _escape_markup(str(ext_info['id']))
     cmd_id = _commands._command_safe_id(ext_info['id'])
     if is_installed:
         _commands.console.print("[green]✓ Installed[/green]")
-        metadata = manager.registry.get(ext_info['id'])
-        priority = normalize_priority(metadata.get("priority") if isinstance(metadata, dict) else None)
+        if metadata_is_dict and not metadata.get("enabled", True):
+            _commands.console.print("[dim]Status:[/dim] [yellow]Disabled[/yellow]")
+        priority = normalize_priority(metadata.get("priority") if metadata_is_dict else None)
         _commands.console.print(f"[dim]Priority:[/dim] {priority}")
+        if _is_newer(catalog_version, str(version)):
+            latest = catalog_version if catalog_version.startswith("v") else f"v{catalog_version}"
+            update_hint = f" (specify extension update {cmd_id})" if install_allowed else ""
+            _commands.console.print(f"[green]Update available:[/green] {_escape_markup(latest)}{update_hint}")
         _commands.console.print(f"\nTo remove: specify extension remove {cmd_id}")
     elif install_allowed:
         _commands.console.print("[yellow]Not installed[/yellow]")

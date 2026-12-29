@@ -7,6 +7,7 @@ import shlex
 import shutil
 import subprocess
 import sys
+from contextlib import nullcontext
 from pathlib import Path
 from typing import Any
 
@@ -25,7 +26,13 @@ from ._assets import (
     _locate_bundled_workflow,
     get_speckit_version,
 )
-from ._console import StepTracker, console, select_with_arrows, show_banner
+from ._console import (
+    StepTracker,
+    console,
+    select_with_arrows,
+    show_banner,
+    show_powershell_support_notice,
+)
 from ._utils import check_tool
 
 
@@ -262,7 +269,7 @@ def ensure_constitution_from_template(
 
 
 def register(app: typer.Typer) -> None:
-    from .integrations._lifecycle import external_lifecycle, initial_directory_state, lifecycle_owns_rollback, lifecycle_success
+    from .integrations._lifecycle import builtin_journal, external_lifecycle, initial_directory_state, lifecycle_owns_rollback, lifecycle_success
 
     @app.command()
     @external_lifecycle("init")
@@ -288,6 +295,10 @@ def register(app: typer.Typer) -> None:
             False,
             "--force",
             help="Force merge/overwrite when using --here (skip confirmation)",
+        ),
+        allow_symlinks: bool = typer.Option(
+            False, "--allow-symlinks",
+            help="Persist permission for contained symlinks in migrated FileHelper operations (default: deny).",
         ),
         non_interactive: bool = typer.Option(
             False,
@@ -402,6 +413,11 @@ def register(app: typer.Typer) -> None:
             invoke_prefix_for_integration as _invoke_prefix_for_integration,
             with_integration_setting as _with_integration_setting,
         )
+        from .integration_state import (
+            installed_integration_keys,
+            integration_settings as _stored_integration_settings,
+            try_read_integration_json,
+        )
         from .integrations._commands import (
             _parse_integration_options,
             _write_integration_json,
@@ -499,7 +515,7 @@ def register(app: typer.Typer) -> None:
                         console.print("[yellow]Operation cancelled[/yellow]")
                         raise typer.Exit(0)
         else:
-            project_path = Path(project_name).resolve()
+            project_path = Path(project_name).absolute()
             original_directory = initial_directory_state(project_path)
             dir_existed_before = original_directory[0] if original_directory else project_path.exists()
             if dir_existed_before:
@@ -533,6 +549,20 @@ def register(app: typer.Typer) -> None:
                     console.print()
                     console.print(error_panel)
                     raise typer.Exit(1)
+
+        from ._file_policy import (
+            ProjectPolicyError, prepare_init_root, read_project_options,
+        )
+        from .file_helper import FileHelper, FileHelperError
+
+        try:
+            # Existing targets are checked before any integration or scaffold mutation.
+            previous_init_options = (
+                read_project_options(project_path) if dir_existed_before else {}
+            )
+        except ProjectPolicyError as exc:
+            console.print(f"[red]Error:[/red] {_escape_markup(str(exc))}")
+            raise typer.Exit(1) from exc
 
         if integration:
             if integration not in AGENT_CONFIG:
@@ -676,6 +706,12 @@ def register(app: typer.Typer) -> None:
         # hangs when Rich tries to restore cursor state via VT escape sequences.
         _transient = sys.platform != "win32"
 
+        try:
+            project_path = prepare_init_root(project_path).resolve()
+        except (OSError, FileHelperError, RuntimeError) as exc:
+            console.print(f"[red]Error:[/red] Cannot create project root: {_escape_markup(str(exc))}")
+            raise typer.Exit(1) from exc
+
         with Live(
             tracker.render(), console=console, refresh_per_second=8, transient=_transient
         ) as live:
@@ -684,6 +720,18 @@ def register(app: typer.Typer) -> None:
                 from .integrations.manifest import IntegrationManifest
 
                 tracker.start("integration")
+                # Re-init keeps the other installed integrations and their
+                # settings; the selected one stores only the options passed here.
+                current, _state_error = try_read_integration_json(project_path)
+                current = current or {}
+                installed_keys = installed_integration_keys(current)
+                other_settings = {
+                    key: setting
+                    for key, setting in _stored_integration_settings(current).items()
+                    if key != resolved_integration.key
+                }
+                if resolved_integration.key not in installed_keys:
+                    installed_keys.append(resolved_integration.key)
                 manifest = IntegrationManifest(
                     resolved_integration.key,
                     project_path,
@@ -705,20 +753,60 @@ def register(app: typer.Typer) -> None:
                     project_path,
                     integration_parsed_options or None,
                 )
-                resolved_integration.setup(
-                    project_path,
-                    manifest,
-                    parsed_options=integration_parsed_options or None,
-                    script_type=selected_script,
-                    raw_options=integration_options,
-                    events=events_map,
-                )
-                manifest.save()
+                # Into an existing directory, journal every write up to the
+                # manifest and state commit, so a failure restores it instead
+                # of leaving files no manifest describes. A new directory is
+                # removed on failure instead.
+                journal = nullcontext()
+                if dir_existed_before and not lifecycle_owns_rollback():
+                    from .integrations._helpers import _MANIFEST_READ_ERRORS
 
+                    try:
+                        recorded = IntegrationManifest.load(
+                            resolved_integration.key, project_path
+                        ).files
+                    except _MANIFEST_READ_ERRORS:
+                        # Unreadable or absent: the journal still covers the
+                        # integration's folder and observed writes.
+                        recorded = {}
+                    journal = builtin_journal(
+                        project_path, resolved_integration.key, recorded,
+                        lambda: resolved_integration.upgrade_output_folders(
+                            project_path, integration_parsed_options or None, integration_options
+                        ),
+                    )
+                with journal:
+                    resolved_integration.setup(
+                        project_path,
+                        manifest,
+                        parsed_options=integration_parsed_options or None,
+                        script_type=selected_script,
+                        raw_options=integration_options,
+                        events=events_map,
+                    )
+                    manifest.save()
+                    integration_settings = _with_integration_setting(
+                        {"integration_settings": other_settings},
+                        resolved_integration.key,
+                        resolved_integration,
+                        script_type=selected_script,
+                        raw_options=integration_options,
+                        parsed_options=integration_parsed_options or None,
+                        project_root=project_path,
+                    )
+                    _write_integration_json(
+                        project_path,
+                        resolved_integration.key,
+                        installed_keys,
+                        integration_settings,
+                    )
+
+                # Re-registration is best effort, so it runs after the commit.
                 if force:
                     from .integrations._helpers import (
                         _register_extensions_for_agent,
                         _register_presets_for_agent,
+                        _resync_manifest_after_registration,
                     )
 
                     _register_extensions_for_agent(
@@ -739,21 +827,15 @@ def register(app: typer.Typer) -> None:
                         ),
                     )
 
-                integration_settings = _with_integration_setting(
-                    {},
-                    resolved_integration.key,
-                    resolved_integration,
-                    script_type=selected_script,
-                    raw_options=integration_options,
-                    parsed_options=integration_parsed_options or None,
-                    project_root=project_path,
-                )
-                _write_integration_json(
-                    project_path,
-                    resolved_integration.key,
-                    [resolved_integration.key],
-                    integration_settings,
-                )
+                    # The manifest was saved right before registration, so every
+                    # tracked file is unmodified; passing them all keeps recovered
+                    # markers on files registration didn't change (#5078).
+                    _resync_manifest_after_registration(
+                        manifest,
+                        resolved_integration.key,
+                        unmodified_files=set(manifest.files),
+                        continuing="The project was re-initialized, but its manifest hashes may be stale.",
+                    )
 
                 tracker.complete(
                     "integration",
@@ -824,17 +906,21 @@ def register(app: typer.Typer) -> None:
                     tracker.error("workflow", f"install failed: {sanitized_wf[:120]}")
 
                 init_opts = {
+                    **previous_init_options,
                     "ai": selected_ai,
                     "integration": resolved_integration.key,
                     "here": here,
                     "script": selected_script,
-                    "feature_numbering": "sequential",
+                    "feature_numbering": previous_init_options.get("feature_numbering", "sequential"),
                     "speckit_version": get_speckit_version(),
+                    "allow_symlinks": allow_symlinks,
                 }
                 if resolved_integration.is_skills_mode(
                     integration_parsed_options or None, project_root=project_path
                 ):
                     init_opts["ai_skills"] = True
+                else:
+                    init_opts.pop("ai_skills", None)
                 save_init_options(project_path, init_opts)
 
                 ensure_executable_scripts(project_path, tracker=tracker)
@@ -961,7 +1047,26 @@ def register(app: typer.Typer) -> None:
                 ensure_constitution_from_template(project_path, tracker=tracker)
 
                 tracker.complete("final", "project ready")
-            except (typer.Exit, SystemExit):
+            except (typer.Exit, SystemExit) as exc:
+                # A failing step that already reported its own error exits
+                # here (e.g. a shared-infrastructure OSError becomes
+                # typer.Exit(1)); remove a directory this run created, as the
+                # generic failure path below does.
+                exit_code = getattr(exc, "exit_code", getattr(exc, "code", 1))
+                if (
+                    exit_code not in (0, None)
+                    and not here and not dir_existed_before
+                    and initial_directory_state(project_path) is None
+                    and not lifecycle_owns_rollback()
+                ):
+                    # Deny-mode, handle-based removal beneath the trusted
+                    # parent; best effort, so the step's own error stands
+                    # (an already-missing target raises FileNotFoundError).
+                    try:
+                        with FileHelper(project_path.parent) as files:
+                            files.delete(project_path.name, recursive=True)
+                    except (OSError, FileHelperError):
+                        pass
                 raise
             except Exception as e:
                 tracker.error("final", str(e))
@@ -1003,6 +1108,8 @@ def register(app: typer.Typer) -> None:
             console.print(tracker.render())
         lifecycle_success("\n[bold green]Project ready.[/bold green]")
 
+        show_powershell_support_notice()
+
         agent_config = AGENT_CONFIG.get(selected_ai)
         if agent_config:
             agent_folder = agent_config["folder"] or integration_parsed_options.get(
@@ -1029,6 +1136,24 @@ def register(app: typer.Typer) -> None:
             steps_lines.append("1. You're already in the project directory!")
             step_num = 2
 
+        if not resolved_integration.list_command_templates():
+            steps_lines.append(
+                f"{step_num}. Choose an integration: [cyan]specify integration list[/cyan]"
+            )
+            steps_lines.append(
+                f"{step_num + 1}. Switch this project to it: [cyan]specify integration switch <key>[/cyan]"
+            )
+            console.print()
+            console.print(
+                Panel(
+                    "\n".join(steps_lines),
+                    title="Next Steps",
+                    border_style="cyan",
+                    padding=(1, 2),
+                )
+            )
+            return
+
         _is_skills_integration = resolved_integration.is_skills_mode(
             integration_parsed_options or None, project_root=project_path
         )
@@ -1049,8 +1174,6 @@ def register(app: typer.Typer) -> None:
         muse_skill_mode = selected_ai == "muse" and _is_skills_integration
         grok_skill_mode = selected_ai == "grok" and _is_skills_integration
         dsh_skill_mode = selected_ai == "dsh" and _is_skills_integration
-        cline_skill_mode = selected_ai == "cline"
-        forge_skill_mode = selected_ai == "forge"
         bob_skill_mode = selected_ai == "bob" and _is_skills_integration
         native_skill_mode = (
             codex_skill_mode
@@ -1127,28 +1250,18 @@ def register(app: typer.Typer) -> None:
             step_num += 1
         usage_label = "skills" if native_skill_mode else "slash commands"
 
-        from ._invocation_style import (
-            is_dollar_skills_agent as _is_dollar_skills_agent,
-            is_slash_skills_agent as _is_slash_skills_agent,
+        invoke_prefix = _invoke_prefix_for_integration(
+            resolved_integration,
+            resolved_integration.key,
+            integration_parsed_options or None,
+            project_path,
+        )
+        invoke_separator = resolved_integration.effective_invoke_separator(
+            integration_parsed_options or None, project_root=project_path
         )
 
-        # `_is_skills_integration` means the integration is installed in
-        # skills mode, which is the semantic equivalent of `ai_skills_enabled`
-        # used by `is_slash_skills_agent()`.
-        _ai_skills_enabled = _is_skills_integration
-
         def _display_cmd(name: str) -> str:
-            if _is_dollar_skills_agent(selected_ai, _ai_skills_enabled):
-                return f"$speckit-{name}"
-            if kimi_skill_mode:
-                return f"/skill:speckit-{name}"
-            if (
-                _is_slash_skills_agent(selected_ai, _ai_skills_enabled)
-                or cline_skill_mode
-                or forge_skill_mode
-            ):
-                return f"/speckit-{name}"
-            return f"/speckit.{name}"
+            return f"{invoke_prefix}speckit{invoke_separator}{name}"
 
         steps_lines.append(
             f"{step_num}. Start using {usage_label} with your coding agent:"

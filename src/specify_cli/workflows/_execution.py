@@ -14,6 +14,8 @@ from typing import Any
 
 import yaml
 
+from specify_cli.integrations._capture import cancel_captures
+
 from .base import StepContext, StepResult, StepStatus
 from .composition import (
     CallError,
@@ -228,6 +230,8 @@ def check_node(step, node, *, changed=None, new_children=()):
             if (
                 not isinstance(bound_definition, dict)
                 or not isinstance(bound_definition.get("workflow"), dict)
+                or not isinstance(binding.get("workflow"), str)
+                or not binding["workflow"]
                 or bound_definition["workflow"].get("id") != binding.get("workflow")
                 or not isinstance(binding.get("inputs"), dict)
                 or "workflow_dir" not in binding
@@ -331,6 +335,13 @@ def active_step(tree):
     return None
 
 
+def bound_scopes(tree):
+    """Yield (path, binding, node) for every bound workflow call, in execution order."""
+    for _, node, path, _ in walk_execution(tree["sequence"]):
+        if binding := node.get("binding"):
+            yield path, binding, node
+
+
 def scope_summaries(tree, run_status="running"):
     """Report workflow boundaries without exposing private inputs or results.
 
@@ -340,24 +351,22 @@ def scope_summaries(tree, run_status="running"):
     summaries = []
     active = active_step(tree)
     active_path = active[0] if active is not None else ()
-    for _, node, path, _ in walk_execution(tree["sequence"]):
-        binding = node.get("binding")
-        if binding:
-            output = node.get("result", {}).get("output", {})
-            status = output.get("status")
-            if status is None:
-                status = (
-                    run_status
-                    if run_status in HALTING and active_path[:len(path)] == path
-                    else "running"
-                )
-            summaries.append(
-                {
-                    "scope_path": path,
-                    "workflow_id": binding["workflow"],
-                    "status": status,
-                }
+    for path, binding, node in bound_scopes(tree):
+        output = node.get("result", {}).get("output", {})
+        status = output.get("status")
+        if status is None:
+            status = (
+                run_status
+                if run_status in HALTING and active_path[:len(path)] == path
+                else "running"
             )
+        summaries.append(
+            {
+                "scope_path": path,
+                "workflow_id": binding["workflow"],
+                "status": status,
+            }
+        )
     return summaries
 
 
@@ -373,6 +382,8 @@ def child_context_for_call(parent, binding, definition):
         default_integration=definition.default_integration,
         default_model=definition.default_model,
         default_options=definition.default_options,
+        default_reasoning_effort=definition.default_reasoning_effort,
+        default_context_size=definition.default_context_size,
     )
 
 
@@ -394,6 +405,30 @@ def result_view(node):
     if "fan_results" in node:
         return {**result, "output": {**result["output"], "results": node["fan_results"]}}
     return result
+
+
+def _shutdown_workers(
+    pool: ThreadPoolExecutor, pending: Any, *, interrupted: bool
+) -> None:
+    """Cancel *pending* fan-out futures and wait for the running workers.
+
+    Ctrl+C raises ``KeyboardInterrupt`` in this thread only, and captured CLIs
+    run in their own session or job, so a worker's capture would run on while
+    the pool waits for it. After an interruption, before the wait or during
+    it, the workers' captures are killed and the wait is repeated.
+    """
+    for future in list(pending):
+        future.cancel()
+    if not interrupted:
+        try:
+            pool.shutdown(wait=True)
+            return
+        except KeyboardInterrupt:
+            with cancel_captures():
+                pool.shutdown(wait=True)
+            raise
+    with cancel_captures():
+        pool.shutdown(wait=True)
 
 
 @dataclass(frozen=True)
@@ -944,21 +979,25 @@ class Execution:
                 halted.set()
                 raise
 
-        with ThreadPoolExecutor(max_workers=workers) as pool:
-            futures = {i: pool.submit(run_item_guarded, i) for i in range(workers)}
+        pool = ThreadPoolExecutor(max_workers=workers)
+        futures = {}
+        interrupted = False
+        try:
+            futures.update(
+                (i, pool.submit(run_item_guarded, i)) for i in range(workers)
+            )
             for index in range(len(items)):
-                try:
-                    outcome, error, value = futures.pop(index).result()
-                except BaseException:
-                    for future in futures.values():
-                        future.cancel()
-                    raise
+                outcome, error, value = futures.pop(index).result()
                 results.append(value)
                 if outcome in HALTING:
-                    for future in futures.values():
-                        future.cancel()
                     return outcome, error, results
                 following = index + workers
                 if following < len(items) and not halted.is_set():
                     futures[following] = pool.submit(run_item_guarded, following)
+        except KeyboardInterrupt:
+            # Anywhere in submission or collection, not only in result().
+            interrupted = True
+            raise
+        finally:
+            _shutdown_workers(pool, futures.values(), interrupted=interrupted)
         return "completed", None, results
